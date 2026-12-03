@@ -40,7 +40,7 @@ const IDLE_GRACE_MS = 1000;
 /** Seconds for the colours at a fixed spot to drift once around the hue wheel */
 const HUE_DRIFT_SECONDS = 45;
 /** Hue wheel turns per long side of the screen, measured along the diagonal */
-const HUE_FREQUENCY = 0.9;
+const HUE_FREQUENCY = 0.75;
 /** OkLab lightness the hue wheel is taken at: low enough for saturated reds and violets, high enough that blue is not dim */
 const HUE_LIGHTNESS = 0.6;
 /** Velocity cells along each edge where flow into the wall eases to a stop */
@@ -261,21 +261,32 @@ const DISPLAY_FRAG = /* glsl */ `
   varying vec2 vUv;
   ${DYE_STEP_GLSL}
 
-  // Where along red, yellow, green the hue turns from fading toward red to fading toward green
-  #define EMBER_SPLIT 1.5
+  // Below this brightness (after the square root) dye falls to black faster than the plain curve,
+  // so faded strokes leave instead of lingering as large dull fields; brighter dye is untouched
+  #define TOE 0.5
+  // Mixed dye (opposite hues added together) comes out greyish. Saturation under RECOVER_BELOW
+  // (raised for dimmer dye, where grey reads dullest) is pushed back up, keeping the hue: a quarter
+  // grey mix comes out about half saturated, while near-white pastel cores barely change. The
+  // wheel's own colours sit above it and stay exactly as they are
+  #define RECOVER_BELOW 0.6
+  #define RECOVERY 2.5
+  // Dim orange and yellow read as brown, dim lime as olive. As they dim, yellow and everything
+  // warmer squeeze toward red by up to WARM_SHIFT (yellow to orange, orange to red-orange, red
+  // stays red), and lime and greener lean toward green by up to LIME_SHIFT. Hue positions run red
+  // (0), yellow (1), green (2), with blue the lowest channel; the turn from one to the other sits
+  // in the gap between the wheel's yellow (0.94) and its lime (1.15)
+  #define WARM_SHIFT 0.43
+  #define LIME_SHIFT 0.3
 
-  // A dim orange or yellow on black reads as brown or olive, so as they fade, warm hues cool
-  // toward red, like embers (and lime toward green); bright dye, and every other hue, keeps its hue
-  vec3 ember(vec3 c) {
+  vec3 settle(vec3 c, float dim) {
     float hi = max(max(c.r, c.g), c.b);
     if (c.b > min(c.r, c.g) || hi <= c.b) return c;
-    // Position from red (0) through yellow (1) to green (2), with blue the lowest channel
     float span = hi - c.b;
     float x = c.r >= c.g ? (c.g - c.b) / span : 2.0 - (c.r - c.b) / span;
-    float toward = x < EMBER_SPLIT
-      ? 0.9 * x * (EMBER_SPLIT - x) / (0.25 * EMBER_SPLIT * EMBER_SPLIT)
-      : -0.5 * (x - EMBER_SPLIT) * (2.0 - x) / (0.25 * (2.0 - EMBER_SPLIT) * (2.0 - EMBER_SPLIT));
-    x = clamp(x - (1.0 - smoothstep(0.25, 0.8, hi)) * toward, 0.0, 2.0);
+    float shift = x < 0.94 ? -WARM_SHIFT * x / 0.94
+                : x < 1.15 ? mix(-WARM_SHIFT, LIME_SHIFT, smoothstep(0.94, 1.15, x))
+                : LIME_SHIFT * (2.0 - x) / 0.85;
+    x = clamp(x + dim * shift, 0.0, 2.0);
     return x <= 1.0 ? vec3(hi, c.b + span * x, c.b) : vec3(c.b + span * (2.0 - x), hi, c.b);
   }
 
@@ -283,14 +294,22 @@ const DISPLAY_FRAG = /* glsl */ `
     vec2 shift = dyeStep(vUv);
     vec3 col = max(mix(texture2D(previousDye, vUv - blend * shift).rgb,
                        texture2D(dyeField, vUv + (1.0 - blend) * shift).rgb, blend), 0.0);
-    // Brightness from the strongest channel (the square root, as before), with a shoulder past the
-    // knee that eases it toward 1; every channel scales by the same factor, so the hue holds and
+    // Brightness from the strongest channel: its square root, with the toe below and a shoulder past
+    // the knee that eases it toward 1; every channel scales by the same factor, so the hue holds and
     // dense overlaps stay coloured instead of clipping toward white
     float m = max(max(col.r, col.g), col.b);
     float v = sqrt(m);
+    v *= smoothstep(0.0, TOE, v);
     float knee = 0.75;
     float mapped = v < knee ? v : knee + (1.0 - knee) * (1.0 - exp((knee - v) / (1.0 - knee)));
-    col = ember(col * (mapped / max(m, 1e-6)));
+    float dim = 1.0 - smoothstep(0.3, 0.9, mapped);
+
+    float saturation = (m - min(min(col.r, col.g), col.b)) / max(m, 1e-6);
+    float under = max(1.0 - saturation / (RECOVER_BELOW + 0.3 * dim), 0.0);
+    float lifted = saturation + RECOVERY * saturation * under * under;
+    col = m - (m - col) * (lifted / max(saturation, 1e-6));
+
+    col = settle(col * (mapped / max(m, 1e-6)), dim);
     // Half a step of dither hides the 8-bit banding of slow dark gradients; it fades out toward
     // black, so the background stays pure black
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
