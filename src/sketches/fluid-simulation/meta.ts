@@ -6,7 +6,7 @@ const meta: SketchMeta = {
   title: "Fluid",
   thumbnailURL: thumbnail,
   load: () => import("./FluidSimulation"),
-  description: "An interactive fluid dynamics simulation with realistic physics and customizable color trails.",
+  description: "An interactive fluid dynamics simulation with realistic physics and colors that follow where you draw.",
   technologies: ["Three.js", "GLSL", "React Three Fiber", "FBO"],
 };
 

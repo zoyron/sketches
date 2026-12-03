@@ -23,6 +23,8 @@ const STROKE_GAP_MS = 100;
 const STROKE_MAX_JUMP = 0.25;
 /** An unattended window keeps flowing this long before holding still, so focus that bounces straight back never stutters */
 const IDLE_GRACE_MS = 1000;
+/** Seconds for the colours at a fixed spot to drift once around the palette */
+const HUE_DRIFT_SECONDS = 45;
 
 const QUAD_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -93,7 +95,7 @@ const VELOCITY_FRAG = /* glsl */ `
   }
 `;
 
-// Dye: carried by the flow, fed by the pointer in the chosen colour, fading 1 % per tick
+// Dye: carried by the flow, fed by the pointer in a colour picked from where it is, fading 1 % per tick
 const DYE_FRAG = /* glsl */ `
   uniform sampler2D velocityField;
   uniform sampler2D dyeField;
@@ -101,10 +103,25 @@ const DYE_FRAG = /* glsl */ `
   uniform vec2 pointer;
   uniform float ink;
   uniform float seed;
-  uniform vec3 fluidColor;
+  uniform float drift;
   varying vec2 vUv;
 
+  // Palette cycles per long side measured along the diagonal (about one cycle dragging straight
+  // across the long side), and the peak channel of the injected colour, as the old default red's
+  #define HUE_FREQUENCY 1.3
+  #define HUE_PEAK 0.6
+
   float hash(float n) { return fract(sin(n) * 43758.5453123); }
+
+  // Inigo Quilez's cosine palette: red, magenta, violet, blue, azure, cyan, pink, back to red.
+  // Green only rises opposite red, so there is no yellow or orange to darken into brown
+  vec3 palette(float t) {
+    vec3 a = vec3(0.5, 0.0, 0.5);
+    vec3 b = vec3(0.5, 0.8, 0.5);
+    vec3 c = vec3(1.0);
+    vec3 d = vec3(0.0, -0.55, -0.48);
+    return max(a + b * cos(6.28318 * (c * t + d)), 0.0);
+  }
 
   void main() {
     vec2 uv = vUv;
@@ -112,12 +129,21 @@ const DYE_FRAG = /* glsl */ `
     vec4 vel = texture2D(velocityField, uv);
     vec4 col = texture2D(dyeField, uv - 0.1 * vel.xy * stepSize * 2.0);
 
-    vec3 rgb = fluidColor * (0.8 + hash(seed) * 0.2);
+    // One colour per splat, from the pointer rather than the fragment, so the splat's long tail
+    // carries the stroke's own hue instead of tinting the screen with a gradient. The grid's cells
+    // are square, so scaling by it makes the hue sweep equal per screen distance either way
+    vec2 q = (pointer - 0.5) * resolution / max(resolution.x, resolution.y);
+    float t = dot(q, vec2(0.7071)) * HUE_FREQUENCY + drift;
+    vec3 hue = palette(t);
+    // Every hue at the same peak, so none fades into the black
+    hue /= max(max(hue.r, hue.g), hue.b);
+    vec3 rgb = HUE_PEAK * hue * (0.8 + hash(seed) * 0.2);
     // 1 / distance^1.6, written on the squared distance
     vec2 p = uv - pointer;
     col.rgb += ink / pow(dot(p, p) + 1e-7, 0.8) * rgb;
 
-    col = clamp(col, 0.0, 5.0);
+    // Capped by its strongest channel, so dense dye keeps its hue instead of clipping toward white
+    col.rgb *= min(1.0, 5.0 / max(max(max(col.r, col.g), col.b), 1e-6));
     col = max(col - col * 0.01, 0.0);
 
     gl_FragColor = col;
@@ -129,8 +155,15 @@ const DISPLAY_FRAG = /* glsl */ `
   varying vec2 vUv;
 
   void main() {
-    vec4 col = texture2D(dyeField, vUv);
-    gl_FragColor = vec4(sqrt(col.rgb), 1.0);
+    vec3 col = max(texture2D(dyeField, vUv).rgb, 0.0);
+    // Brightness from the strongest channel (the square root, as before), with a shoulder past the
+    // knee that eases it toward 1; every channel scales by the same factor, so the hue holds and
+    // dense overlaps stay coloured instead of clipping toward white
+    float m = max(max(col.r, col.g), col.b);
+    float v = sqrt(m);
+    float knee = 0.75;
+    float mapped = v < knee ? v : knee + (1.0 - knee) * (1.0 - exp((knee - v) / (1.0 - knee)));
+    gl_FragColor = vec4(col * (mapped / max(m, 1e-6)), 1.0);
   }
 `;
 
@@ -186,14 +219,13 @@ const smoothstep = (edge0: number, edge1: number, x: number) => {
 };
 
 interface SceneProps {
-  fluidColor: THREE.Color;
   /** Whether the simulation advances; when false the last frame holds */
   running: boolean;
   /** Whether the pointer stirs the fluid */
   interactive: boolean;
 }
 
-const FluidSimulationScene = ({ fluidColor, running, interactive }: SceneProps) => {
+const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
   const gl = useThree((state) => state.gl);
   const size = useThree((state) => state.size);
   const wantedGrid = gridFor(size.width, size.height);
@@ -220,7 +252,7 @@ const FluidSimulationScene = ({ fluidColor, running, interactive }: SceneProps) 
         dyeField: { value: null },
         ink: { value: 0 },
         seed: { value: 0 },
-        fluidColor: { value: new THREE.Vector3() },
+        drift: { value: 0 },
       }),
       displayPass: makePass(DISPLAY_FRAG, { dyeField: { value: null } }),
       resamplePass: makePass(RESAMPLE_FRAG, { source: { value: null }, scale: { value: new THREE.Vector4(1, 1, 1, 1) } }),
@@ -241,10 +273,6 @@ const FluidSimulationScene = ({ fluidColor, running, interactive }: SceneProps) 
     },
     [sim],
   );
-
-  useEffect(() => {
-    sim.dyePass.uniforms.fluidColor.value.set(fluidColor.r, fluidColor.g, fluidColor.b);
-  }, [sim, fluidColor]);
 
   // Pointer: moves gather into one stroke per tick, so every tick the pointer moved in stirs,
   // however input events and frames line up, and its strength follows the distance per tick
@@ -359,6 +387,8 @@ const FluidSimulationScene = ({ fluidColor, running, interactive }: SceneProps) 
     sim.dyePass.uniforms.velocityField.value = velocity[0].texture;
     sim.dyePass.uniforms.dyeField.value = dye[0].texture;
     sim.dyePass.uniforms.seed.value = (sim.ticks % 1000) + 0.5;
+    // Sim time, not wall time: the drift keeps pace at any frame rate and holds while paused
+    sim.dyePass.uniforms.drift.value = ((sim.ticks * TICK) / HUE_DRIFT_SECONDS) % 1;
     draw(sim.dyePass, dye[1]);
     dye.reverse();
   };
@@ -491,8 +521,6 @@ const useAnimating = (host: React.RefObject<HTMLElement>, enabled: boolean) => {
 };
 
 const FluidSimulation: React.FC = () => {
-  const [color, setColor] = useState('#cc1a1a');
-  const fluidColor = useMemo(() => new THREE.Color(color), [color]);
   const host = useRef<HTMLDivElement>(null);
   const reducedMotion = useReducedMotion();
   const animating = useAnimating(host, !reducedMotion);
@@ -506,17 +534,8 @@ const FluidSimulation: React.FC = () => {
         gl={{ antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance' }}
         style={{ background: '#000000' }}
       >
-        <FluidSimulationScene fluidColor={fluidColor} running={animating} interactive={!reducedMotion} />
+        <FluidSimulationScene running={animating} interactive={!reducedMotion} />
       </Canvas>
-
-      <div className="absolute bottom-4 right-4 bg-black/70 backdrop-blur-md p-2 rounded-xl border border-white/10 shadow-lg">
-        <input
-          type="color"
-          value={color}
-          onChange={(e) => setColor(e.target.value)}
-          className="w-10 h-10 sm:w-12 sm:h-10 rounded-lg cursor-pointer border-0 hover:opacity-80 transition-opacity"
-        />
-      </div>
     </div>
   );
 };
