@@ -23,8 +23,14 @@ const STROKE_GAP_MS = 100;
 const STROKE_MAX_JUMP = 0.25;
 /** An unattended window keeps flowing this long before holding still, so focus that bounces straight back never stutters */
 const IDLE_GRACE_MS = 1000;
-/** Seconds for the colours at a fixed spot to drift once around the palette */
+/** Seconds for the colours at a fixed spot to drift once around the hue wheel */
 const HUE_DRIFT_SECONDS = 45;
+/** Hue wheel turns per long side of the screen, measured along the diagonal */
+const HUE_FREQUENCY = 0.9;
+/** OkLab lightness the hue wheel is taken at: low enough for saturated reds and violets, high enough that blue is not dim */
+const HUE_LIGHTNESS = 0.6;
+/** Cells along each edge where the flow eases to a stop against the wall */
+const EDGE_CELLS = 3;
 
 const QUAD_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -43,6 +49,8 @@ const VELOCITY_FRAG = /* glsl */ `
   varying vec2 vUv;
 
   #define dt 0.13
+  #define FORCE_RADIUS 0.4
+  #define EDGE_CELLS ${EDGE_CELLS.toFixed(1)}
   #define vorticityThreshold 0.22
   #define velocityThreshold 10.0
   #define viscosityThreshold 0.7
@@ -73,9 +81,12 @@ const VELOCITY_FRAG = /* glsl */ `
     fluidData.xyw = texture2D(velocityField, uvHistory).xyw;
 
     // The pointer pushes around its latest position (drag is zero when it did not move); the
-    // epsilon keeps the force finite at the pointer itself (the clamp below bounds it either way)
-    vec2 p = uv - pointer;
-    vec2 extForce = 0.0008 / (dot(p, p) + 1e-6) * drag;
+    // epsilon keeps the force finite at the pointer itself (the clamp below bounds it either way).
+    // Measured in long sides, so the push is round on any screen, and windowed to a finite reach,
+    // so a stroke stirs its neighbourhood rather than the whole screen
+    vec2 p = (uv - pointer) * resolution / max(resolution.x, resolution.y);
+    float reach = 1.0 - smoothstep(0.3 * FORCE_RADIUS, FORCE_RADIUS, length(p));
+    vec2 extForce = 0.0008 / (dot(p, p) + 1e-6) * reach * drag;
 
     fluidData.xy += dt * (viscosityForce - densityInvariance + extForce);
     fluidData.xy = max(vec2(0.0), abs(fluidData.xy) - 5e-6) * sign(fluidData.xy);
@@ -85,8 +96,11 @@ const VELOCITY_FRAG = /* glsl */ `
     vorticity *= vorticityThreshold / (length(vorticity) + 1e-5) * fluidData.w;
     fluidData.xy += vorticity;
 
-    fluidData.y *= smoothstep(0.5, 0.48, abs(uv.y - 0.5));
-    fluidData.x *= smoothstep(0.5, 0.49, abs(uv.x - 0.5));
+    // Flow into a wall eases to a stop over the same few cells on every side, whatever the aspect
+    // or grid; the outermost cell (half a cell from the edge) stops it fully
+    vec2 cells = uv * resolution;
+    vec2 wall = min(cells, resolution - cells) - 0.5;
+    fluidData.xy *= smoothstep(0.0, EDGE_CELLS, wall);
 
     fluidData = clamp(fluidData, vec4(vec2(-velocityThreshold), 0.5, -vorticityThreshold),
                                  vec4(vec2(velocityThreshold), 3.0, vorticityThreshold));
@@ -103,48 +117,40 @@ const DYE_FRAG = /* glsl */ `
   uniform vec2 pointer;
   uniform float ink;
   uniform float seed;
-  uniform float drift;
+  uniform vec3 inkColor;
   varying vec2 vUv;
 
-  // Palette cycles per long side measured along the diagonal (about one cycle dragging straight
-  // across the long side), and the peak channel of the injected colour, as the old default red's
-  #define HUE_FREQUENCY 1.3
-  #define HUE_PEAK 0.6
+  // Peak channel of the injected colour (as the old default red's), the splat's reach in long
+  // sides, and the linear part of the fade, which takes faded dye to true black
+  #define INK_PEAK 0.6
+  #define SPLAT_RADIUS 0.25
+  #define FADE_FLOOR 0.0001
+  #define EDGE_CELLS ${EDGE_CELLS.toFixed(1)}
 
   float hash(float n) { return fract(sin(n) * 43758.5453123); }
-
-  // Inigo Quilez's cosine palette: red, magenta, violet, blue, azure, cyan, pink, back to red.
-  // Green only rises opposite red, so there is no yellow or orange to darken into brown
-  vec3 palette(float t) {
-    vec3 a = vec3(0.5, 0.0, 0.5);
-    vec3 b = vec3(0.5, 0.8, 0.5);
-    vec3 c = vec3(1.0);
-    vec3 d = vec3(0.0, -0.55, -0.48);
-    return max(a + b * cos(6.28318 * (c * t + d)), 0.0);
-  }
 
   void main() {
     vec2 uv = vUv;
     vec2 stepSize = 1.0 / resolution;
-    vec4 vel = texture2D(velocityField, uv);
-    vec4 col = texture2D(dyeField, uv - 0.1 * vel.xy * stepSize * 2.0);
+    // The walls slow the flow into them to a stop, which stalled dye just short of the edge and
+    // left a dark frame. Flow toward a wall is taken from just inside the slowed band instead, so
+    // dye runs on out past the edge; flow away from a wall stays as it is
+    vec2 inner = clamp(uv, (EDGE_CELLS + 0.5) * stepSize, 1.0 - (EDGE_CELLS + 0.5) * stepSize);
+    vec2 velHere = texture2D(velocityField, uv).xy;
+    vec2 velInner = texture2D(velocityField, inner).xy;
+    vec2 vel = mix(velHere, velInner, step(0.0, velInner * sign(uv - 0.5)));
+    vec4 col = texture2D(dyeField, uv - 0.1 * vel * stepSize * 2.0);
 
-    // One colour per splat, from the pointer rather than the fragment, so the splat's long tail
-    // carries the stroke's own hue instead of tinting the screen with a gradient. The grid's cells
-    // are square, so scaling by it makes the hue sweep equal per screen distance either way
-    vec2 q = (pointer - 0.5) * resolution / max(resolution.x, resolution.y);
-    float t = dot(q, vec2(0.7071)) * HUE_FREQUENCY + drift;
-    vec3 hue = palette(t);
-    // Every hue at the same peak, so none fades into the black
-    hue /= max(max(hue.r, hue.g), hue.b);
-    vec3 rgb = HUE_PEAK * hue * (0.8 + hash(seed) * 0.2);
-    // 1 / distance^1.6, written on the squared distance
-    vec2 p = uv - pointer;
-    col.rgb += ink / pow(dot(p, p) + 1e-7, 0.8) * rgb;
+    // 1 / distance^1.6, written on the squared distance, in long sides so the splat is round,
+    // and windowed to a finite reach so a stroke never tints the whole screen
+    vec2 p = (uv - pointer) * resolution / max(resolution.x, resolution.y);
+    float reach = 1.0 - smoothstep(0.3 * SPLAT_RADIUS, SPLAT_RADIUS, length(p));
+    vec3 rgb = INK_PEAK * inkColor * (0.8 + hash(seed) * 0.2);
+    col.rgb += ink * reach / pow(dot(p, p) + 1e-7, 0.8) * rgb;
 
     // Capped by its strongest channel, so dense dye keeps its hue instead of clipping toward white
     col.rgb *= min(1.0, 5.0 / max(max(max(col.r, col.g), col.b), 1e-6));
-    col = max(col - col * 0.01, 0.0);
+    col = max(col * 0.99 - FADE_FLOOR, 0.0);
 
     gl_FragColor = col;
   }
@@ -153,6 +159,24 @@ const DYE_FRAG = /* glsl */ `
 const DISPLAY_FRAG = /* glsl */ `
   uniform sampler2D dyeField;
   varying vec2 vUv;
+
+  // Where along red, yellow, green the hue turns from fading toward red to fading toward green
+  #define EMBER_SPLIT 1.5
+
+  // A dim orange or yellow on black reads as brown or olive, so as they fade, warm hues cool
+  // toward red, like embers (and lime toward green); bright dye, and every other hue, keeps its hue
+  vec3 ember(vec3 c) {
+    float hi = max(max(c.r, c.g), c.b);
+    if (c.b > min(c.r, c.g) || hi <= c.b) return c;
+    // Position from red (0) through yellow (1) to green (2), with blue the lowest channel
+    float span = hi - c.b;
+    float x = c.r >= c.g ? (c.g - c.b) / span : 2.0 - (c.r - c.b) / span;
+    float toward = x < EMBER_SPLIT
+      ? 0.9 * x * (EMBER_SPLIT - x) / (0.25 * EMBER_SPLIT * EMBER_SPLIT)
+      : -0.5 * (x - EMBER_SPLIT) * (2.0 - x) / (0.25 * (2.0 - EMBER_SPLIT) * (2.0 - EMBER_SPLIT));
+    x = clamp(x - (1.0 - smoothstep(0.25, 0.8, hi)) * toward, 0.0, 2.0);
+    return x <= 1.0 ? vec3(hi, c.b + span * x, c.b) : vec3(c.b + span * (2.0 - x), hi, c.b);
+  }
 
   void main() {
     vec3 col = max(texture2D(dyeField, vUv).rgb, 0.0);
@@ -163,7 +187,7 @@ const DISPLAY_FRAG = /* glsl */ `
     float v = sqrt(m);
     float knee = 0.75;
     float mapped = v < knee ? v : knee + (1.0 - knee) * (1.0 - exp((knee - v) / (1.0 - knee)));
-    gl_FragColor = vec4(col * (mapped / max(m, 1e-6)), 1.0);
+    gl_FragColor = vec4(ember(col * (mapped / max(m, 1e-6))), 1.0);
   }
 `;
 
@@ -218,6 +242,41 @@ const smoothstep = (edge0: number, edge1: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+/** OkLab to linear sRGB */
+const oklabToLinear = (l: number, a: number, b: number): [number, number, number] => {
+  const l3 = (l + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m3 = (l - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s3 = (l - 0.0894841775 * a - 1.291485548 * b) ** 3;
+  return [
+    4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+    -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+    -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3,
+  ];
+};
+
+const encodeSrgb = (c: number) => (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
+
+/**
+ * The ink colour for a turn around the hue wheel, as display values with the brightest channel
+ * at 1. Hues are spaced evenly by eye (OkLCh), each at the most chroma sRGB holds at one
+ * lightness, so no hue band dominates and blue comes out a bright azure rather than a dim navy
+ */
+const hueColor = (turn: number, out: THREE.Vector3) => {
+  const angle = turn * Math.PI * 2;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  let low = 0;
+  let high = 0.4;
+  for (let i = 0; i < 16; i++) {
+    const chroma = (low + high) / 2;
+    const rgb = oklabToLinear(HUE_LIGHTNESS, chroma * cos, chroma * sin);
+    if (rgb.every((c) => c >= 0 && c <= 1)) low = chroma;
+    else high = chroma;
+  }
+  const [r, g, b] = oklabToLinear(HUE_LIGHTNESS, low * cos, low * sin).map((c) => encodeSrgb(Math.min(Math.max(c, 0), 1)));
+  out.set(r, g, b).divideScalar(Math.max(r, g, b));
+};
+
 interface SceneProps {
   /** Whether the simulation advances; when false the last frame holds */
   running: boolean;
@@ -252,7 +311,7 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
         dyeField: { value: null },
         ink: { value: 0 },
         seed: { value: 0 },
-        drift: { value: 0 },
+        inkColor: { value: new THREE.Vector3(1, 0, 0) },
       }),
       displayPass: makePass(DISPLAY_FRAG, { dyeField: { value: null } }),
       resamplePass: makePass(RESAMPLE_FRAG, { source: { value: null }, scale: { value: new THREE.Vector4(1, 1, 1, 1) } }),
@@ -370,6 +429,14 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
     sim.pointer.set(p.bx, p.by);
     sim.drag.set(THREE.MathUtils.clamp(dx * 250, -8, 8), THREE.MathUtils.clamp(dy * 250, -8, 8));
     sim.dyePass.uniforms.ink.value = 0.0008 * smoothstep(-0.5, 0.5, Math.hypot(dx, dy));
+
+    // One colour per splat, from where the pointer is: the hue runs along the diagonal, the same
+    // per screen distance either way (cells are square), and drifts with sim time, so it keeps
+    // pace at any frame rate and holds while paused
+    const long = Math.max(sim.grid.x, sim.grid.y);
+    const across = ((p.bx - 0.5) * sim.grid.x + (p.by - 0.5) * sim.grid.y) / long;
+    const turn = across * Math.SQRT1_2 * HUE_FREQUENCY + (sim.ticks * TICK) / HUE_DRIFT_SECONDS;
+    hueColor(turn, sim.dyePass.uniforms.inkColor.value);
   };
 
   const tick = () => {
@@ -387,8 +454,6 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
     sim.dyePass.uniforms.velocityField.value = velocity[0].texture;
     sim.dyePass.uniforms.dyeField.value = dye[0].texture;
     sim.dyePass.uniforms.seed.value = (sim.ticks % 1000) + 0.5;
-    // Sim time, not wall time: the drift keeps pace at any frame rate and holds while paused
-    sim.dyePass.uniforms.drift.value = ((sim.ticks * TICK) / HUE_DRIFT_SECONDS) % 1;
     draw(sim.dyePass, dye[1]);
     dye.reverse();
   };
