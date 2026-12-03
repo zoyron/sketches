@@ -6,21 +6,35 @@ import * as THREE from 'three';
 const TICK = 1 / 60;
 /** Ticks one frame may catch up; a longer stall is dropped instead of replayed */
 const MAX_TICKS_PER_FRAME = 3;
-/** Velocity solver passes per tick */
-const SUBSTEPS = 2;
+/**
+ * Pressure passes per tick, two Jacobi iterations each, after the one the divergence pass does. Each
+ * tick starts from the last tick's pressure (scaled by the retention), which is already close, so a
+ * few iterations keep the flow incompressible. Every pass costs about the same whatever the grid
+ * size (render pass overhead dominates), so passes, not cells, are what to save
+ */
+const PRESSURE_PASSES = 2;
+const PRESSURE_RETENTION = 0.9;
 
-/** Grid long side in cells; the short side follows the screen's aspect so cells stay square */
-const GRID_LONG = 384;
-const GRID_LONG_COMPACT = 256;
+/**
+ * Grid long sides in cells; the short side follows the screen's aspect so cells stay square. The
+ * flow is smooth, so velocity and pressure run on a coarse grid, where the solver's many passes
+ * are cheap; dye only rides on it, one pass a tick, so it gets a fine grid and crisp edges
+ */
+const VELOCITY_LONG = 224;
+const VELOCITY_LONG_COMPACT = 176;
+const DYE_LONG = 1024;
+const DYE_LONG_COMPACT = 640;
 const GRID_MIN = 32;
-/** Screens narrower than this use the compact grid */
+/** Screens narrower than this use the compact grids */
 const COMPACT_WIDTH = 768;
-/** The display pass only upsamples a soft, coarse grid, so extra device pixels buy nothing */
+/** The dye grid is coarser than the screen, so extra device pixels would only upsample it further */
 const PIXEL_RATIO = 1;
 
 /** A pointer that pauses longer than this, or jumps further (share of the long side), starts a fresh stroke */
 const STROKE_GAP_MS = 100;
 const STROKE_MAX_JUMP = 0.25;
+/** Fastest stroke the flow follows, in long sides per second */
+const STROKE_MAX_SPEED = 3;
 /** An unattended window keeps flowing this long before holding still, so focus that bounces straight back never stutters */
 const IDLE_GRACE_MS = 1000;
 /** Seconds for the colours at a fixed spot to drift once around the hue wheel */
@@ -29,8 +43,8 @@ const HUE_DRIFT_SECONDS = 45;
 const HUE_FREQUENCY = 0.9;
 /** OkLab lightness the hue wheel is taken at: low enough for saturated reds and violets, high enough that blue is not dim */
 const HUE_LIGHTNESS = 0.6;
-/** Cells along each edge where the flow eases to a stop against the wall */
-const EDGE_CELLS = 3;
+/** Velocity cells along each edge where flow into the wall eases to a stop */
+const EDGE_CELLS = 2;
 
 const QUAD_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -40,78 +54,167 @@ const QUAD_VERT = /* glsl */ `
   }
 `;
 
-// Velocity solver. Texel layout: xy velocity in cells, z density, w curl.
+// Velocity texels: xy velocity in cells (of the velocity grid) per second.
+// Pressure texels: x pressure, y divergence, z curl.
+
+// Velocity next to a cell, with the walls as the solver sees them: past an edge the flow mirrors
+// the cell's own, its component into the wall flipped, so nothing crosses the wall and flow along
+// it slides freely. Scalars (pressure, curl) past an edge repeat the edge cell, which clamped
+// sampling does on its own
+const WALL_GLSL = /* glsl */ `
+  vec2 neighbourVelocity(sampler2D field, vec2 uv, vec2 offset, vec2 here) {
+    vec2 at = uv + offset;
+    vec2 v = texture2D(field, at).xy;
+    if (at.x < 0.0 || at.x > 1.0) v = vec2(-here.x, here.y);
+    if (at.y < 0.0 || at.y > 1.0) v = vec2(here.x, -here.y);
+    return v;
+  }
+`;
+
+// Starts the projection: the flow's divergence and curl, and a first Jacobi iteration from the last
+// tick's pressure, eased by the retention
+const DIVERGENCE_FRAG = /* glsl */ `
+  uniform sampler2D velocityField;
+  uniform sampler2D pressureField;
+  uniform vec2 resolution;
+  varying vec2 vUv;
+  ${WALL_GLSL}
+
+  #define RETENTION ${PRESSURE_RETENTION.toFixed(4)}
+
+  void main() {
+    vec2 texel = 1.0 / resolution;
+    vec2 here = texture2D(velocityField, vUv).xy;
+    vec2 l = neighbourVelocity(velocityField, vUv, vec2(-texel.x, 0.0), here);
+    vec2 r = neighbourVelocity(velocityField, vUv, vec2(texel.x, 0.0), here);
+    vec2 b = neighbourVelocity(velocityField, vUv, vec2(0.0, -texel.y), here);
+    vec2 t = neighbourVelocity(velocityField, vUv, vec2(0.0, texel.y), here);
+    float divergence = 0.5 * (r.x - l.x + t.y - b.y);
+    float curl = 0.5 * ((r.y - l.y) - (t.x - b.x));
+
+    float pressure = texture2D(pressureField, vUv - vec2(texel.x, 0.0)).x
+                   + texture2D(pressureField, vUv + vec2(texel.x, 0.0)).x
+                   + texture2D(pressureField, vUv - vec2(0.0, texel.y)).x
+                   + texture2D(pressureField, vUv + vec2(0.0, texel.y)).x;
+    gl_FragColor = vec4(0.25 * (RETENTION * pressure - divergence), divergence, curl, 0.0);
+  }
+`;
+
+// Two Jacobi iterations toward the pressure that cancels the divergence, in one pass: the second
+// iteration's neighbours are worked out from the first's on the spot (exactly as two passes would,
+// walls included), since a pass costs far more than the extra reads
+const PRESSURE_FRAG = /* glsl */ `
+  uniform sampler2D pressureField;
+  uniform vec2 resolution;
+  varying vec2 vUv;
+
+  vec2 texel;
+
+  float jacobi(vec2 at) {
+    // A neighbour past the wall is the edge cell itself
+    at = clamp(at, 0.5 * texel, 1.0 - 0.5 * texel);
+    return 0.25 * (texture2D(pressureField, at - vec2(texel.x, 0.0)).x
+                 + texture2D(pressureField, at + vec2(texel.x, 0.0)).x
+                 + texture2D(pressureField, at - vec2(0.0, texel.y)).x
+                 + texture2D(pressureField, at + vec2(0.0, texel.y)).x
+                 - texture2D(pressureField, at).y);
+  }
+
+  void main() {
+    texel = 1.0 / resolution;
+    vec4 here = texture2D(pressureField, vUv);
+    float pressure = jacobi(vUv - vec2(texel.x, 0.0)) + jacobi(vUv + vec2(texel.x, 0.0))
+                   + jacobi(vUv - vec2(0.0, texel.y)) + jacobi(vUv + vec2(0.0, texel.y));
+    gl_FragColor = vec4(0.25 * (pressure - here.y), here.yzw);
+  }
+`;
+
+// Ends the projection and moves the flow on in one pass: the pressure gradient comes off wherever
+// the flow is read, leaving it incompressible, so it rolls into curls instead of squashing; then it
+// carries itself along, fades a little, vorticity confinement pushes around each swirl (keeping
+// curls the coarse grid would blur), and the pointer drags it toward the stroke's velocity
 const VELOCITY_FRAG = /* glsl */ `
   uniform sampler2D velocityField;
+  uniform sampler2D pressureField;
   uniform vec2 resolution;
   uniform vec2 pointer;
   uniform vec2 drag;
+  uniform float dragActive;
   varying vec2 vUv;
 
-  #define dt 0.13
-  #define FORCE_RADIUS 0.4
+  #define DT ${TICK.toFixed(8)}
+  // Share of the flow kept per tick (about a quarter left after two seconds)
+  #define DISSIPATION 0.988
+  #define CURL_STRENGTH 5.0
+  // The push's size and its finite reach, in long sides, and how strongly the flow takes on the
+  // stroke's velocity at its centre per tick
+  #define FORCE_SIZE 0.035
+  #define FORCE_REACH 0.12
+  #define FORCE_GRIP 0.6
+  // A cap on any velocity, in cells per second, so no stroke can blow the flow up
+  #define MAX_SPEED 1500.0
   #define EDGE_CELLS ${EDGE_CELLS.toFixed(1)}
-  #define vorticityThreshold 0.22
-  #define velocityThreshold 10.0
-  #define viscosityThreshold 0.7
+
+  vec2 texel;
+
+  vec2 gradient(vec2 at) {
+    return 0.5 * vec2(texture2D(pressureField, at + vec2(texel.x, 0.0)).x - texture2D(pressureField, at - vec2(texel.x, 0.0)).x,
+                      texture2D(pressureField, at + vec2(0.0, texel.y)).x - texture2D(pressureField, at - vec2(0.0, texel.y)).x);
+  }
+
+  vec2 projected(vec2 at) {
+    return texture2D(velocityField, at).xy - gradient(at);
+  }
 
   void main() {
-    vec2 uv = vUv;
-    vec2 stepSize = 1.0 / resolution;
-    float k = 0.2, s = k / dt;
+    texel = 1.0 / resolution;
+    vec2 from = clamp(vUv - DT * projected(vUv) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+    vec2 v = projected(from) * DISSIPATION;
 
-    vec4 fluidData = texture2D(velocityField, uv);
-    vec4 fr = texture2D(velocityField, uv + vec2(stepSize.x, 0.0));
-    vec4 fl = texture2D(velocityField, uv - vec2(stepSize.x, 0.0));
-    vec4 ft = texture2D(velocityField, uv + vec2(0.0, stepSize.y));
-    vec4 fd = texture2D(velocityField, uv - vec2(0.0, stepSize.y));
+    // Curl is the same before and after the gradient comes off, so the divergence pass's serves
+    float curl = texture2D(pressureField, from).z;
+    vec2 toward = 0.5 * vec2(abs(texture2D(pressureField, from + vec2(texel.x, 0.0)).z) - abs(texture2D(pressureField, from - vec2(texel.x, 0.0)).z),
+                             abs(texture2D(pressureField, from + vec2(0.0, texel.y)).z) - abs(texture2D(pressureField, from - vec2(0.0, texel.y)).z));
+    toward /= max(length(toward), 1e-4);
+    v += DT * CURL_STRENGTH * curl * vec2(toward.y, -toward.x);
 
-    vec3 ddx = (fr - fl).xyz * 0.5;
-    vec3 ddy = (ft - fd).xyz * 0.5;
-    float divergence = ddx.x + ddy.y;
-    vec2 densityDiff = vec2(ddx.z, ddy.z);
+    // Measured in long sides, so the push is round on any screen
+    vec2 p = (vUv - pointer) * resolution / max(resolution.x, resolution.y);
+    float d2 = dot(p, p);
+    float reach = 1.0 - smoothstep(0.5 * FORCE_REACH, FORCE_REACH, sqrt(d2));
+    v = mix(v, drag, dragActive * FORCE_GRIP * exp(-d2 / (FORCE_SIZE * FORCE_SIZE)) * reach);
+    v *= min(1.0, MAX_SPEED / max(length(v), 1e-6));
 
-    fluidData.z -= dt * dot(vec3(densityDiff, divergence), fluidData.xyz);
-
-    vec2 laplacian = fr.xy + fl.xy + ft.xy + fd.xy - 4.0 * fluidData.xy;
-    vec2 viscosityForce = viscosityThreshold * laplacian;
-
-    vec2 densityInvariance = s * densityDiff;
-    vec2 uvHistory = uv - dt * fluidData.xy * stepSize;
-    fluidData.xyw = texture2D(velocityField, uvHistory).xyw;
-
-    // The pointer pushes around its latest position (drag is zero when it did not move); the
-    // epsilon keeps the force finite at the pointer itself (the clamp below bounds it either way).
-    // Measured in long sides, so the push is round on any screen, and windowed to a finite reach,
-    // so a stroke stirs its neighbourhood rather than the whole screen
-    vec2 p = (uv - pointer) * resolution / max(resolution.x, resolution.y);
-    float reach = 1.0 - smoothstep(0.3 * FORCE_RADIUS, FORCE_RADIUS, length(p));
-    vec2 extForce = 0.0008 / (dot(p, p) + 1e-6) * reach * drag;
-
-    fluidData.xy += dt * (viscosityForce - densityInvariance + extForce);
-    fluidData.xy = max(vec2(0.0), abs(fluidData.xy) - 5e-6) * sign(fluidData.xy);
-
-    fluidData.w = (fd.x - ft.x + fr.y - fl.y);
-    vec2 vorticity = vec2(abs(ft.w) - abs(fd.w), abs(fl.w) - abs(fr.w));
-    vorticity *= vorticityThreshold / (length(vorticity) + 1e-5) * fluidData.w;
-    fluidData.xy += vorticity;
-
-    // Flow into a wall eases to a stop over the same few cells on every side, whatever the aspect
-    // or grid; the outermost cell (half a cell from the edge) stops it fully
-    vec2 cells = uv * resolution;
+    // Flow into a wall eases to a stop over the last few cells, the same on every side whatever
+    // the aspect or grid; flow along a wall, or away from it, keeps going
+    vec2 cells = vUv * resolution;
     vec2 wall = min(cells, resolution - cells) - 0.5;
-    fluidData.xy *= smoothstep(0.0, EDGE_CELLS, wall);
+    vec2 into = step(0.0, v * sign(vUv - 0.5));
+    v *= mix(vec2(1.0), smoothstep(0.0, EDGE_CELLS, wall), into);
 
-    fluidData = clamp(fluidData, vec4(vec2(-velocityThreshold), 0.5, -vorticityThreshold),
-                                 vec4(vec2(velocityThreshold), 3.0, vorticityThreshold));
+    gl_FragColor = vec4(v, 0.0, 0.0);
+  }
+`;
 
-    gl_FragColor = fluidData;
+// How far dye moves in one tick, in uv. The walls slow flow into them to a stop, which would stall
+// dye just short of the edge and leave a dark frame, so flow toward a wall is taken from just
+// inside the slowed band instead, and dye runs on out past the edge; flow away from a wall stays
+const DYE_STEP_GLSL = /* glsl */ `
+  uniform sampler2D velocityField;
+  uniform vec2 velocityResolution;
+
+  vec2 dyeStep(vec2 uv) {
+    vec2 texel = 1.0 / velocityResolution;
+    vec2 inner = clamp(uv, (${EDGE_CELLS.toFixed(1)} + 0.5) * texel, 1.0 - (${EDGE_CELLS.toFixed(1)} + 0.5) * texel);
+    vec2 velHere = texture2D(velocityField, uv).xy;
+    vec2 velInner = texture2D(velocityField, inner).xy;
+    vec2 vel = mix(velHere, velInner, step(0.0, velInner * sign(uv - 0.5)));
+    return ${TICK.toFixed(8)} * vel * texel;
   }
 `;
 
 // Dye: carried by the flow, fed by the pointer in a colour picked from where it is, fading 1 % per tick
 const DYE_FRAG = /* glsl */ `
-  uniform sampler2D velocityField;
   uniform sampler2D dyeField;
   uniform vec2 resolution;
   uniform vec2 pointer;
@@ -119,27 +222,19 @@ const DYE_FRAG = /* glsl */ `
   uniform float seed;
   uniform vec3 inkColor;
   varying vec2 vUv;
+  ${DYE_STEP_GLSL}
 
   // Peak channel of the injected colour (as the old default red's), the splat's reach in long
   // sides, and the linear part of the fade, which takes faded dye to true black
   #define INK_PEAK 0.6
   #define SPLAT_RADIUS 0.25
   #define FADE_FLOOR 0.0001
-  #define EDGE_CELLS ${EDGE_CELLS.toFixed(1)}
 
   float hash(float n) { return fract(sin(n) * 43758.5453123); }
 
   void main() {
     vec2 uv = vUv;
-    vec2 stepSize = 1.0 / resolution;
-    // The walls slow the flow into them to a stop, which stalled dye just short of the edge and
-    // left a dark frame. Flow toward a wall is taken from just inside the slowed band instead, so
-    // dye runs on out past the edge; flow away from a wall stays as it is
-    vec2 inner = clamp(uv, (EDGE_CELLS + 0.5) * stepSize, 1.0 - (EDGE_CELLS + 0.5) * stepSize);
-    vec2 velHere = texture2D(velocityField, uv).xy;
-    vec2 velInner = texture2D(velocityField, inner).xy;
-    vec2 vel = mix(velHere, velInner, step(0.0, velInner * sign(uv - 0.5)));
-    vec4 col = texture2D(dyeField, uv - 0.1 * vel * stepSize * 2.0);
+    vec4 col = texture2D(dyeField, uv - dyeStep(uv));
 
     // 1 / distance^1.6, written on the squared distance, in long sides so the splat is round,
     // and windowed to a finite reach so a stroke never tints the whole screen
@@ -156,9 +251,15 @@ const DYE_FRAG = /* glsl */ `
   }
 `;
 
+// Draws the dye between its last two ticks, so motion advances evenly on every frame whatever the
+// display's rate: the older state carried forward by the frame's share of the tick, blended into
+// the newer one carried back by the rest
 const DISPLAY_FRAG = /* glsl */ `
   uniform sampler2D dyeField;
+  uniform sampler2D previousDye;
+  uniform float blend;
   varying vec2 vUv;
+  ${DYE_STEP_GLSL}
 
   // Where along red, yellow, green the hue turns from fading toward red to fading toward green
   #define EMBER_SPLIT 1.5
@@ -179,7 +280,9 @@ const DISPLAY_FRAG = /* glsl */ `
   }
 
   void main() {
-    vec3 col = max(texture2D(dyeField, vUv).rgb, 0.0);
+    vec2 shift = dyeStep(vUv);
+    vec3 col = max(mix(texture2D(previousDye, vUv - blend * shift).rgb,
+                       texture2D(dyeField, vUv + (1.0 - blend) * shift).rgb, blend), 0.0);
     // Brightness from the strongest channel (the square root, as before), with a shoulder past the
     // knee that eases it toward 1; every channel scales by the same factor, so the hue holds and
     // dense overlaps stay coloured instead of clipping toward white
@@ -187,7 +290,12 @@ const DISPLAY_FRAG = /* glsl */ `
     float v = sqrt(m);
     float knee = 0.75;
     float mapped = v < knee ? v : knee + (1.0 - knee) * (1.0 - exp((knee - v) / (1.0 - knee)));
-    gl_FragColor = vec4(ember(col * (mapped / max(m, 1e-6))), 1.0);
+    col = ember(col * (mapped / max(m, 1e-6)));
+    // Half a step of dither hides the 8-bit banding of slow dark gradients; it fades out toward
+    // black, so the background stays pure black
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    col += noise / 255.0 * smoothstep(0.0, 3.0 / 255.0, max(max(col.r, col.g), col.b));
+    gl_FragColor = vec4(col, 1.0);
   }
 `;
 
@@ -228,13 +336,18 @@ const makePass = (fragmentShader: string, uniforms: Record<string, THREE.IUnifor
     blending: THREE.NoBlending,
   });
 
-/** Grid cells for a screen size: long side fixed, short side following the aspect */
-const gridFor = (width: number, height: number): [number, number] => {
-  const long = width < COMPACT_WIDTH ? GRID_LONG_COMPACT : GRID_LONG;
+/** Grid cells for a screen size: long side given, short side following the aspect */
+const gridFor = (width: number, height: number, long: number): [number, number] => {
   const aspect = Math.max(width, 1) / Math.max(height, 1);
   return aspect >= 1
     ? [long, Math.max(GRID_MIN, Math.round(long / aspect))]
     : [Math.max(GRID_MIN, Math.round(long * aspect)), long];
+};
+
+/** The time of the frame being drawn, in ms: the display's frame time where the browser gives it, so frame steps are even */
+const frameTime = () => {
+  const time = document.timeline?.currentTime;
+  return typeof time === 'number' ? time : performance.now();
 };
 
 const smoothstep = (edge0: number, edge1: number, x: number) => {
@@ -287,37 +400,66 @@ interface SceneProps {
 const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
   const gl = useThree((state) => state.gl);
   const size = useThree((state) => state.size);
-  const wantedGrid = gridFor(size.width, size.height);
+  const compact = size.width < COMPACT_WIDTH;
+  const wantedGrid = gridFor(size.width, size.height, compact ? VELOCITY_LONG_COMPACT : VELOCITY_LONG);
+  const wantedDyeGrid = gridFor(size.width, size.height, compact ? DYE_LONG_COMPACT : DYE_LONG);
 
   const sim = useMemo(() => {
     const grid = new THREE.Vector2();
+    const dyeGrid = new THREE.Vector2();
     const pointer = new THREE.Vector2();
     const drag = new THREE.Vector2();
-    const shared = { resolution: { value: grid }, pointer: { value: pointer } };
+    const velocityField = { value: null as THREE.Texture | null };
+    const pressureField = { value: null as THREE.Texture | null };
+    const onGrid = { resolution: { value: grid } };
+    const dyeStep = { velocityField, velocityResolution: { value: grid } };
 
     const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
     quad.frustumCulled = false;
 
     return {
       grid,
+      dyeGrid,
       pointer,
       drag,
+      velocityField,
+      pressureField,
       quad,
       camera: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1),
-      velocityPass: makePass(VELOCITY_FRAG, { ...shared, velocityField: { value: null }, drag: { value: drag } }),
+      divergencePass: makePass(DIVERGENCE_FRAG, { ...onGrid, velocityField, pressureField }),
+      pressurePass: makePass(PRESSURE_FRAG, { ...onGrid, pressureField }),
+      velocityPass: makePass(VELOCITY_FRAG, {
+        ...onGrid,
+        velocityField,
+        pressureField,
+        pointer: { value: pointer },
+        drag: { value: drag },
+        dragActive: { value: 0 },
+      }),
       dyePass: makePass(DYE_FRAG, {
-        ...shared,
-        velocityField: { value: null },
+        ...dyeStep,
+        resolution: { value: dyeGrid },
+        pointer: { value: pointer },
         dyeField: { value: null },
         ink: { value: 0 },
         seed: { value: 0 },
         inkColor: { value: new THREE.Vector3(1, 0, 0) },
       }),
-      displayPass: makePass(DISPLAY_FRAG, { dyeField: { value: null } }),
+      displayPass: makePass(DISPLAY_FRAG, {
+        ...dyeStep,
+        dyeField: { value: null },
+        previousDye: { value: null },
+        blend: { value: 1 },
+      }),
       resamplePass: makePass(RESAMPLE_FRAG, { source: { value: null }, scale: { value: new THREE.Vector4(1, 1, 1, 1) } }),
       velocity: null as Pair | null,
+      pressure: null as Pair | null,
+      /** The latest dye state is [0], the one a tick before it [1] */
       dye: null as Pair | null,
+      /** Time not yet simulated, under one tick once a frame's ticks have run */
       accumulator: 0,
+      /** The last running frame's time, or null when the next frame starts a fresh run */
+      lastTime: null as number | null,
       ticks: 0,
       /** Pointer travel gathered since the last tick, in uv */
       pending: { active: false, ax: 0, ay: 0, bx: 0, by: 0 },
@@ -326,8 +468,16 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
 
   useEffect(
     () => () => {
-      for (const target of [...(sim.velocity ?? []), ...(sim.dye ?? [])]) target.dispose();
-      for (const pass of [sim.velocityPass, sim.dyePass, sim.displayPass, sim.resamplePass]) pass.dispose();
+      for (const target of [...(sim.velocity ?? []), ...(sim.pressure ?? []), ...(sim.dye ?? [])]) target.dispose();
+      for (const pass of [
+        sim.divergencePass,
+        sim.pressurePass,
+        sim.velocityPass,
+        sim.dyePass,
+        sim.displayPass,
+        sim.resamplePass,
+      ])
+        pass.dispose();
       sim.quad.geometry.dispose();
     },
     [sim],
@@ -380,11 +530,11 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
     };
   }, [gl, sim, interactive]);
 
-  // Resuming starts from the present: no replayed backlog, no stroke gathered while paused
+  // Pausing holds the frame as drawn, partway between ticks; resuming carries on from it, with no
+  // replayed backlog and no stroke gathered while paused
   useEffect(() => {
-    if (!running) return;
-    sim.accumulator = 0;
-    sim.pending.active = false;
+    sim.lastTime = null;
+    if (running) sim.pending.active = false;
   }, [running, sim]);
 
   const draw = (material: THREE.ShaderMaterial, target: THREE.WebGLRenderTarget | null) => {
@@ -393,33 +543,43 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
     gl.render(sim.quad, sim.camera);
   };
 
-  /** New targets for a new grid size, carrying the fluid over so a resize never wipes it */
-  const rebuild = (gx: number, gy: number) => {
+  const resample = (source: THREE.WebGLRenderTarget, target: THREE.WebGLRenderTarget, sx = 1, sy = 1) => {
+    const { uniforms } = sim.resamplePass;
+    uniforms.scale.value.set(sx, sy, 1, 1);
+    uniforms.source.value = source.texture;
+    draw(sim.resamplePass, target);
+  };
+
+  /**
+   * New targets for new grid sizes, carrying the fluid over so a resize never wipes it: velocity
+   * rescaled to the new cells, both dye states. Pressure starts over; the next ticks rebuild it
+   */
+  const rebuild = (gx: number, gy: number, dx: number, dy: number) => {
     const velocity = makePair(gx, gy);
-    const dye = makePair(gx, gy);
-    if (sim.velocity && sim.dye) {
-      const { uniforms } = sim.resamplePass;
-      uniforms.scale.value.set(gx / sim.grid.x, gy / sim.grid.y, 1, 1);
-      uniforms.source.value = sim.velocity[0].texture;
-      draw(sim.resamplePass, velocity[0]);
-      uniforms.scale.value.set(1, 1, 1, 1);
-      uniforms.source.value = sim.dye[0].texture;
-      draw(sim.resamplePass, dye[0]);
-      for (const target of [...sim.velocity, ...sim.dye]) target.dispose();
+    const pressure = makePair(gx, gy);
+    const dye = makePair(dx, dy);
+    if (sim.velocity && sim.pressure && sim.dye) {
+      resample(sim.velocity[0], velocity[0], gx / sim.grid.x, gy / sim.grid.y);
+      resample(sim.dye[0], dye[0]);
+      resample(sim.dye[1], dye[1]);
+      for (const target of [...sim.velocity, ...sim.pressure, ...sim.dye]) target.dispose();
     }
     sim.velocity = velocity;
+    sim.pressure = pressure;
     sim.dye = dye;
     sim.grid.set(gx, gy);
+    sim.dyeGrid.set(dx, dy);
   };
 
   /**
    * Takes the pointer travel gathered since the last tick: a splat at the latest position, as the
-   * original did once per frame, with a drag from the whole travel in uv (x250, clamped to 8)
+   * original did once per frame, and a push toward the stroke's velocity over the tick
    */
   const updateStroke = () => {
     const p = sim.pending;
+    const { uniforms } = sim.velocityPass;
     if (!p.active) {
-      sim.drag.set(0, 0);
+      uniforms.dragActive.value = 0;
       sim.dyePass.uniforms.ink.value = 0;
       return;
     }
@@ -427,31 +587,44 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
     const dx = p.bx - p.ax;
     const dy = p.by - p.ay;
     sim.pointer.set(p.bx, p.by);
-    sim.drag.set(THREE.MathUtils.clamp(dx * 250, -8, 8), THREE.MathUtils.clamp(dy * 250, -8, 8));
+    // In cells per second, capped in screen distance so the push stays round
+    const long = Math.max(sim.grid.x, sim.grid.y);
+    sim.drag.set((dx * sim.grid.x) / TICK, (dy * sim.grid.y) / TICK);
+    const cap = (STROKE_MAX_SPEED * long) / Math.max(sim.drag.length(), 1e-6);
+    if (cap < 1) sim.drag.multiplyScalar(cap);
+    uniforms.dragActive.value = 1;
     sim.dyePass.uniforms.ink.value = 0.0008 * smoothstep(-0.5, 0.5, Math.hypot(dx, dy));
 
     // One colour per splat, from where the pointer is: the hue runs along the diagonal, the same
     // per screen distance either way (cells are square), and drifts with sim time, so it keeps
     // pace at any frame rate and holds while paused
-    const long = Math.max(sim.grid.x, sim.grid.y);
     const across = ((p.bx - 0.5) * sim.grid.x + (p.by - 0.5) * sim.grid.y) / long;
     const turn = across * Math.SQRT1_2 * HUE_FREQUENCY + (sim.ticks * TICK) / HUE_DRIFT_SECONDS;
     hueColor(turn, sim.dyePass.uniforms.inkColor.value);
   };
 
+  /** Runs a velocity-grid pass from the current velocity and pressure into a fresh target */
+  const step = (material: THREE.ShaderMaterial, into: Pair) => {
+    sim.velocityField.value = sim.velocity![0].texture;
+    sim.pressureField.value = sim.pressure![0].texture;
+    draw(material, into[1]);
+    into.reverse();
+  };
+
   const tick = () => {
     const velocity = sim.velocity!;
+    const pressure = sim.pressure!;
     const dye = sim.dye!;
     sim.ticks++;
     updateStroke();
 
-    for (let i = 0; i < SUBSTEPS; i++) {
-      sim.velocityPass.uniforms.velocityField.value = velocity[0].texture;
-      draw(sim.velocityPass, velocity[1]);
-      velocity.reverse();
-    }
+    // Projection (divergence, pressure warm started from the last tick's, the gradient taken off),
+    // then advection and forces: the stroke and vorticity confinement
+    step(sim.divergencePass, pressure);
+    for (let i = 0; i < PRESSURE_PASSES; i++) step(sim.pressurePass, pressure);
+    step(sim.velocityPass, velocity);
 
-    sim.dyePass.uniforms.velocityField.value = velocity[0].texture;
+    sim.velocityField.value = velocity[0].texture;
     sim.dyePass.uniforms.dyeField.value = dye[0].texture;
     sim.dyePass.uniforms.seed.value = (sim.ticks % 1000) + 0.5;
     draw(sim.dyePass, dye[1]);
@@ -459,12 +632,15 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
   };
 
   // Priority 1: this callback renders the frame itself, so R3F skips its own scene render
-  useFrame((_, delta) => {
+  useFrame(() => {
     const [gx, gy] = wantedGrid;
-    if (gx !== sim.grid.x || gy !== sim.grid.y) rebuild(gx, gy);
+    const [dx, dy] = wantedDyeGrid;
+    if (gx !== sim.grid.x || gy !== sim.grid.y || dx !== sim.dyeGrid.x || dy !== sim.dyeGrid.y) rebuild(gx, gy, dx, dy);
 
     if (running) {
-      sim.accumulator += delta;
+      const now = frameTime();
+      sim.accumulator += sim.lastTime === null ? 0 : Math.max(0, now - sim.lastTime) / 1000;
+      sim.lastTime = now;
       let ticks = 0;
       while (sim.accumulator >= TICK && ticks < MAX_TICKS_PER_FRAME) {
         tick();
@@ -474,7 +650,11 @@ const FluidSimulationScene = ({ running, interactive }: SceneProps) => {
       if (sim.accumulator >= TICK) sim.accumulator %= TICK;
     }
 
+    // The frame shows the fluid a tick behind, at the frame's own time between the last two ticks
+    sim.velocityField.value = sim.velocity![0].texture;
     sim.displayPass.uniforms.dyeField.value = sim.dye![0].texture;
+    sim.displayPass.uniforms.previousDye.value = sim.dye![1].texture;
+    sim.displayPass.uniforms.blend.value = sim.accumulator / TICK;
     draw(sim.displayPass, null);
   }, 1);
 
