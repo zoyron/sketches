@@ -9,6 +9,8 @@ import homepage from "../home";
 const GalleryPage: React.FC = () => {
   const [isLensOpen, setIsLensOpen] = useState(false);
   const [isInspectorOpen, setIsInspectorOpen] = useState(false);
+  // H hides the gallery's own interface; kept here so it survives moving between sketches
+  const [isUiHidden, setIsUiHidden] = useState(false);
   const { sketchId } = useParams<{ sketchId: string }>();
   const navigate = useNavigate();
 
@@ -27,7 +29,17 @@ const GalleryPage: React.FC = () => {
 
       const currentIndex = sketches.findIndex((s) => s.id === sketchId);
 
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      if (e.key === "h" || e.key === "H") {
+        // Leave browser shortcuts like Cmd+H alone, and toggle once per press, not per auto-repeat
+        if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+        if (!isUiHidden) {
+          setIsLensOpen(false);
+          setIsInspectorOpen(false);
+          // Focus mustn't stay on a control that is fading out of reach
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        }
+        setIsUiHidden(!isUiHidden);
+      } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         e.preventDefault();
         const nextIndex = (currentIndex + 1) % sketches.length;
         navigate(`/sketch/${sketches[nextIndex].id}`);
@@ -43,7 +55,13 @@ const GalleryPage: React.FC = () => {
 
     window.addEventListener("keydown", handleKeyPress);
     return () => window.removeEventListener("keydown", handleKeyPress);
-  }, [sketchId, navigate, isLensOpen, isInspectorOpen]);
+  }, [sketchId, navigate, isLensOpen, isInspectorOpen, isUiHidden]);
+
+  // A class on <html> rather than props, so it also reaches the sketch's hint pill and any lil-gui panel (see index.css)
+  useEffect(() => {
+    document.documentElement.classList.toggle("ui-hidden", isUiHidden);
+    return () => document.documentElement.classList.remove("ui-hidden");
+  }, [isUiHidden]);
 
   return (
     <div className="relative h-screen overflow-hidden bg-noir">
@@ -53,7 +71,7 @@ const GalleryPage: React.FC = () => {
       {/* Menu Button (Top-Right) - Always show */}
       <button
         onClick={() => setIsLensOpen(true)}
-        className="fixed top-8 right-8 z-30 px-6 py-3 border-2 border-white hover:border-light-gray text-white hover:text-light-gray font-body text-sm tracking-wider transition-all duration-300 backdrop-blur-lg bg-noir/60 hover:bg-charcoal/80"
+        className="ui-chrome fixed top-8 right-8 z-30 px-6 py-3 border-2 border-white hover:border-light-gray text-white hover:text-light-gray font-body text-sm tracking-wider transition-all duration-300 backdrop-blur-lg bg-noir/60 hover:bg-charcoal/80"
         aria-label="Open menu"
       >
         <span className="flex items-center gap-2">
@@ -78,7 +96,7 @@ const GalleryPage: React.FC = () => {
       {sketchId !== 'homepage' && (
         <button
           onClick={() => setIsInspectorOpen(!isInspectorOpen)}
-          className="fixed bottom-8 left-8 z-30 px-6 py-3 border-2 border-white hover:border-light-gray text-white hover:text-light-gray font-body text-sm tracking-wider transition-all duration-300 backdrop-blur-lg bg-noir/60 hover:bg-charcoal/80"
+          className="ui-chrome fixed bottom-8 left-8 z-30 px-6 py-3 border-2 border-white hover:border-light-gray text-white hover:text-light-gray font-body text-sm tracking-wider transition-all duration-300 backdrop-blur-lg bg-noir/60 hover:bg-charcoal/80"
           aria-label="Toggle info panel"
         >
           <span className="flex items-center gap-2">
