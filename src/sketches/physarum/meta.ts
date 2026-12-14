@@ -2,7 +2,7 @@ import { SketchMeta } from "../../types/Sketch";
 import thumbnail from "./thumbnail.png";
 
 const meta: SketchMeta = {
-  order: 110,
+  order: 100,
   title: "Physarum",
   thumbnailURL: thumbnail,
   load: () => import("./Physarum"),

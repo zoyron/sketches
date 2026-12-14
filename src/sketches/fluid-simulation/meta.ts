@@ -2,7 +2,7 @@ import { SketchMeta } from "../../types/Sketch";
 import thumbnail from "./thumbnail.png";
 
 const meta: SketchMeta = {
-  order: 100,
+  order: 110,
   title: "Fluid",
   thumbnailURL: thumbnail,
   load: () => import("./FluidSimulation"),
