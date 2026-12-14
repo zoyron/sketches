@@ -18,3 +18,20 @@
     font-family: 'Playfair Display', serif;
   }
 }
+
+/* H hides the interface (GalleryPage puts .ui-hidden on <html>). Opacity fades it out; visibility, which switches only
+   once the fade has finished, is what takes it out of reach, since a transparent button can still be clicked and
+   tabbed to. The cursor is left alone. */
+.ui-chrome,
+.lil-gui.root {
+  transition-property: opacity, visibility, color, background-color, border-color;
+  transition-duration: 300ms;
+  transition-timing-function: ease;
+}
+
+html.ui-hidden .ui-chrome,
+html.ui-hidden .lil-gui.root {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
